@@ -177,11 +177,52 @@ func NewSignedAndEnvelopedData(data []byte, cipher pkcs.Cipher) (*SignedAndEnvel
 	}
 	return result, nil
 }
+func NewSignedAndEnvelopedDataWithSession(data []byte, cipher pkcs.Cipher, session Session) (*SignedAndEnvelopedData, error) {
+	var key []byte
+	var err error
+
+	result := &SignedAndEnvelopedData{
+		session: session,
+	}
+
+	key, err = result.session.GenerateDataKey(cipher.KeySize())
+	if err != nil {
+		return nil, err
+	}
+
+	id, ciphertext, err := cipher.Encrypt(rand.Reader, key, data)
+	if err != nil {
+		return nil, err
+	}
+	result.cek = key
+	result.contentTypeOid = OIDSignedEnvelopedData
+	result.data = data
+	result.digestOid = OIDDigestAlgorithmSHA1
+	result.sed = signedEnvelopedData{
+		Version: 1, // 0 or 1?
+		EncryptedContentInfo: encryptedContentInfo{
+			ContentType:                OIDData,
+			ContentEncryptionAlgorithm: *id,
+			EncryptedContent:           marshalEncryptedContent(ciphertext),
+		},
+	}
+	return result, nil
+}
 
 // NewSMSignedAndEnvelopedData takes data and cipher and initializes a new PKCS7(SM) SignedAndEnvelopedData structure
 // that is ready to be signed via AddSigner and encrypted via AddRecipient. The digest algorithm is set to SM3 by default.
 func NewSMSignedAndEnvelopedData(data []byte, cipher pkcs.Cipher) (*SignedAndEnvelopedData, error) {
 	sd, err := NewSignedAndEnvelopedData(data, cipher)
+	if err != nil {
+		return nil, err
+	}
+	sd.contentTypeOid = SM2OIDSignedEnvelopedData
+	sd.digestOid = OIDDigestAlgorithmSM3
+	sd.sed.EncryptedContentInfo.ContentType = SM2OIDData
+	return sd, nil
+}
+func NewSMSignedAndEnvelopedDataWithSession(data []byte, cipher pkcs.Cipher, session Session) (*SignedAndEnvelopedData, error) {
+	sd, err := NewSignedAndEnvelopedDataWithSession(data, cipher, session)
 	if err != nil {
 		return nil, err
 	}
@@ -261,6 +302,31 @@ func (saed *SignedAndEnvelopedData) AddCertificate(cert *smx509.Certificate) {
 // AddRecipient adds a recipient to the payload
 func (saed *SignedAndEnvelopedData) AddRecipient(recipient *smx509.Certificate) error {
 	encryptedKey, err := saed.session.EncryptdDataKey(saed.cek, recipient, nil)
+	if err != nil {
+		return err
+	}
+	ias, err := cert2issuerAndSerial(recipient)
+	if err != nil {
+		return err
+	}
+	var keyEncryptionAlgorithm asn1.ObjectIdentifier = OIDEncryptionAlgorithmRSA
+	if recipient.SignatureAlgorithm == smx509.SM2WithSM3 {
+		keyEncryptionAlgorithm = OIDKeyEncryptionAlgorithmSM2
+	}
+	info := recipientInfo{
+		Version:               1,
+		IssuerAndSerialNumber: ias,
+		KeyEncryptionAlgorithm: pkix.AlgorithmIdentifier{
+			Algorithm:  keyEncryptionAlgorithm,
+			Parameters: asn1.NullRawValue,
+		},
+		EncryptedKey: encryptedKey,
+	}
+	saed.sed.RecipientInfos = append(saed.sed.RecipientInfos, info)
+	return nil
+}
+func (saed *SignedAndEnvelopedData) AddRecipientWithEncryptKeyFunction(recipient *smx509.Certificate, encryptKeyFunc func(cert *smx509.Certificate, key []byte) ([]byte, error)) error {
+	encryptedKey, err := encryptKeyFunc(recipient, saed.cek)
 	if err != nil {
 		return err
 	}
